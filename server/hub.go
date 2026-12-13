@@ -1060,7 +1060,7 @@ func (h *Hub) checkExpiredSessions(now time.Time) {
 	for session, expires := range h.expiredSessions {
 		if now.After(expires) {
 			h.mu.Unlock()
-			h.logger.Printf("Closing expired session %s (private=%s)", session.PublicId(), session.PrivateId())
+			h.logger.Printf("Closing expired session %s", session.PublicId())
 			session.Close()
 			h.mu.Lock()
 			// Should already be deleted by the close code, but better be sure.

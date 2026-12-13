@@ -42,6 +42,10 @@ func (s *housekeepingMutationSession) PublicId() api.PublicSessionId {
 	return s.id
 }
 
+func (s *housekeepingMutationSession) PrivateId() api.PrivateSessionId {
+	return ""
+}
+
 func (s *housekeepingMutationSession) Close() {
 	s.hub.mu.Lock()
 	delete(s.hub.expiredSessions, s)
