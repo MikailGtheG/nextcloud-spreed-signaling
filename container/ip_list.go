@@ -36,6 +36,9 @@ type IPList struct {
 }
 
 func (a *IPList) String() string {
+	if a == nil {
+		return "[]"
+	}
 	var b bytes.Buffer
 	b.WriteString("[")
 	for idx, n := range a.ips {
@@ -49,10 +52,13 @@ func (a *IPList) String() string {
 }
 
 func (a *IPList) Empty() bool {
-	return len(a.ips) == 0
+	return a == nil || len(a.ips) == 0
 }
 
 func (a *IPList) Contains(ip net.IP) bool {
+	if a == nil {
+		return false
+	}
 	return slices.ContainsFunc(a.ips, func(n *net.IPNet) bool {
 		return n.Contains(ip)
 	})
@@ -132,4 +138,47 @@ func DefaultPrivateIPs() *IPList {
 		panic(fmt.Errorf("could not parse private ips %+v: %w", privateIpNets, err))
 	}
 	return allowed
+}
+
+var (
+	// defaultBlockedCandidateNets are never useful as ICE candidates from
+	// remote clients and would only allow them to make the SFU send
+	// connectivity checks to local services (loopback, link-local incl. cloud
+	// metadata endpoints, unspecified, multicast and reserved ranges).
+	// Private ranges (RFC1918, CGNAT, ULA) are NOT included by default as
+	// they are required for LAN / VPN deployments.
+	defaultBlockedCandidateNets = []string{
+		"0.0.0.0/8",
+		"127.0.0.0/8",
+		"169.254.0.0/16",
+		"224.0.0.0/4",
+		"240.0.0.0/4",
+		"::/128",
+		"::1/128",
+		"fe80::/10",
+		"ff00::/8",
+	}
+)
+
+// DefaultBlockedCandidateIPs returns the networks that are filtered from ICE
+// candidates of clients if no "blockedcandidates" are configured.
+func DefaultBlockedCandidateIPs() *IPList {
+	blocked, err := ParseIPList(strings.Join(defaultBlockedCandidateNets, ","))
+	if err != nil {
+		panic(fmt.Errorf("could not parse default blocked candidate networks %+v: %w", defaultBlockedCandidateNets, err))
+	}
+	return blocked
+}
+
+// ParseBlockedCandidates parses the "blockedcandidates" configuration value.
+// An empty value returns the default list, "none" disables the blocklist.
+func ParseBlockedCandidates(value string) (*IPList, error) {
+	switch strings.TrimSpace(value) {
+	case "":
+		return DefaultBlockedCandidateIPs(), nil
+	case "none":
+		return nil, nil
+	default:
+		return ParseIPList(value)
+	}
 }

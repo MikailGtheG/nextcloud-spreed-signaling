@@ -93,3 +93,35 @@ func TestDefaultPrivateIPs(t *testing.T) {
 	assert.True(ips.Contains(net.ParseIP("192.168.10.20")))
 	assert.False(ips.Contains(net.ParseIP("1.1.1.1")))
 }
+
+func TestDefaultBlockedCandidates(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	blocked, err := ParseBlockedCandidates("")
+	require.NoError(err)
+	require.False(blocked.Empty())
+	for _, ip := range []string{"127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.1", "169.254.169.254", "fe80::1", "0.0.0.1", "224.0.0.251", "ff02::fb", "255.255.255.255"} {
+		assert.True(blocked.Contains(net.ParseIP(ip)), "%s should be blocked", ip)
+	}
+	// Private ranges are required for LAN / VPN deployments.
+	for _, ip := range []string{"10.1.2.3", "192.168.1.2", "172.16.0.1", "100.64.0.1", "fd00::1", "1.2.3.4", "2001:4860::8888"} {
+		assert.False(blocked.Contains(net.ParseIP(ip)), "%s should not be blocked", ip)
+	}
+
+	none, err := ParseBlockedCandidates("none")
+	require.NoError(err)
+	assert.Nil(none)
+	assert.True(none.Empty())
+	assert.False(none.Contains(net.ParseIP("127.0.0.1")))
+	assert.Equal("[]", none.String())
+
+	custom, err := ParseBlockedCandidates("1.2.3.0/24")
+	require.NoError(err)
+	assert.True(custom.Contains(net.ParseIP("1.2.3.4")))
+	assert.False(custom.Contains(net.ParseIP("127.0.0.1")))
+
+	_, err = ParseBlockedCandidates("not-an-ip")
+	assert.Error(err)
+}
