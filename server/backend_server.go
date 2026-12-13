@@ -114,6 +114,18 @@ func (t *turnSettings) Equal(other *turnSettings) bool {
 		slices.Equal(t.servers, other.servers)
 }
 
+const (
+	defaultTurnCredentialsTTL    = 24 * time.Hour
+	minTurnCredentialsTTLSeconds = 5 * 60
+	maxTurnCredentialsTTLSeconds = 7 * 24 * 60 * 60
+
+	// Minimum length of TURN API keys / secrets before a warning is logged.
+	minTurnSecretLength = 32
+
+	// Usernames from TURN REST requests are included in the credentials.
+	maxTurnUsernameLength = 128
+)
+
 func loadTurnSettings(cfg *goconf.ConfigFile) (*turnSettings, error) {
 	apikey, _ := config.GetStringOptionWithEnv(cfg, "turn", "apikey")
 	secret, _ := config.GetStringOptionWithEnv(cfg, "turn", "secret")
@@ -129,11 +141,18 @@ func loadTurnSettings(cfg *goconf.ConfigFile) (*turnSettings, error) {
 		}
 	}
 
+	valid := defaultTurnCredentialsTTL
+	if ttl, _ := cfg.GetInt("turn", "ttl"); ttl != 0 {
+		if ttl < minTurnCredentialsTTLSeconds || ttl > maxTurnCredentialsTTLSeconds {
+			return nil, fmt.Errorf("TURN credentials ttl must be between %d and %d seconds", minTurnCredentialsTTLSeconds, maxTurnCredentialsTTLSeconds)
+		}
+		valid = time.Duration(ttl) * time.Second
+	}
+
 	return &turnSettings{
-		apikey: apikey,
-		secret: []byte(secret),
-		// TODO(jojo): Make the validity for TURN credentials configurable.
-		valid:   24 * time.Hour,
+		apikey:  apikey,
+		secret:  []byte(secret),
+		valid:   valid,
 		servers: serverslist,
 	}, nil
 }
@@ -145,7 +164,14 @@ func logTurnSettings(logger log.Logger, settings *turnSettings) {
 	}
 
 	logger.Printf("Using configured TURN API key")
+	if len(settings.apikey) < minTurnSecretLength || settings.apikey == "the-api-key-for-the-rest-service" {
+		logger.Printf("WARNING: The TURN API key is weak, use at least %d random characters (e.g. \"openssl rand -hex 32\")", minTurnSecretLength)
+	}
 	logger.Printf("Using configured shared TURN secret")
+	if len(settings.secret) < minTurnSecretLength || string(settings.secret) == "6d1c17a7-c736-4e22-b02c-e2955b7ecc64" {
+		logger.Printf("WARNING: The shared TURN secret is weak, use at least %d random characters (e.g. \"openssl rand -hex 32\")", minTurnSecretLength)
+	}
+	logger.Printf("TURN credentials are valid for %s", settings.valid)
 	for _, s := range settings.servers {
 		logger.Printf("Adding \"%s\" as TURN server", s)
 	}
@@ -329,6 +355,12 @@ func (b *BackendServer) getTurnCredentials(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if len(username) > maxTurnUsernameLength {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, "Invalid username sent.\n") // nolint
+		return
+	}
+
 	if username == "" {
 		// Make sure to include an actual username in the credentials.
 		username = internal.RandomString(randomUsernameLength)
@@ -355,6 +387,9 @@ func (b *BackendServer) getTurnCredentials(w http.ResponseWriter, r *http.Reques
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	// Credentials must never be stored by intermediate caches.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	w.Write(data) // nolint
 }
@@ -382,8 +417,16 @@ func (b *BackendServer) parseRequestBody(f func(context.Context, http.ResponseWr
 			return
 		}
 
+		// Enforce the limit while reading as well, independently of Content-Length.
+		// This protects the buffer pool when a request body has inconsistent framing.
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 		body, err := b.buffers.ReadAll(r.Body)
 		if err != nil {
+			var maxBytesError *http.MaxBytesError
+			if errors.As(err, &maxBytesError) {
+				http.Error(w, "Request entity too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			b.logger.Println("Error reading body: ", err)
 			http.Error(w, "Could not read body", http.StatusBadRequest)
 			return
@@ -520,7 +563,7 @@ func (b *BackendServer) fixupUserSessions(ctx context.Context, users api.UserDat
 	for _, user := range users {
 		roomSessionId, found := user.SessionId()
 		if !found {
-			b.logger.Printf("User %+v has invalid room session id, ignoring", user)
+			b.logger.Println("User entry without valid room session id, ignoring")
 			delete(user, "sessionId")
 			continue
 		}
@@ -1000,7 +1043,7 @@ func (b *BackendServer) roomHandler(ctx context.Context, w http.ResponseWriter, 
 
 	var request talk.BackendServerRoomRequest
 	if err := json.Unmarshal(body, &request); err != nil {
-		b.logger.Printf("Error decoding body %s: %s", string(body), err)
+		b.logger.Printf("Error decoding backend request for room %s (%d bytes): %s", roomid, len(body), err)
 		http.Error(w, "Could not read body", http.StatusBadRequest)
 		return
 	}
@@ -1051,7 +1094,7 @@ func (b *BackendServer) roomHandler(ctx context.Context, w http.ResponseWriter, 
 	}
 
 	if err != nil {
-		b.logger.Printf("Error processing %s for room %s: %s", string(body), roomid, err)
+		b.logger.Printf("Error processing backend request type %q for room %s: %s", request.Type, roomid, err)
 		http.Error(w, "Error while processing", http.StatusInternalServerError)
 		return
 	}
