@@ -8,6 +8,10 @@ services:
       - "3478:3478/udp"
       - "5349:5349/tcp"           # TURN über TLS ("turns:")
       - "127.0.0.1:8181:8081/tcp" # Signaling nur für den lokalen Reverse-Proxy
+    extra_hosts:
+      # Nextcloud läuft auf demselben Host: Backend-Anfragen bleiben intern
+      # (kein Hairpin-NAT über den Router), TLS-Zertifikat bleibt gültig.
+      - "chat.example.com:host-gateway"
     volumes:
       - /opt/hpb/tls:/tls:ro      # fullchain.pem + privkey.pem, lesbar für uid 1000
     environment:
