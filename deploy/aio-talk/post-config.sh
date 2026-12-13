@@ -16,6 +16,13 @@ if [ -n "${TRUSTED_PROXIES:-}" ]; then
         echo "post-config: $SIGNALING_CONF without [app] section, can't set trustedproxies."
         exit 1
     fi
+    # Validate early, the signaling server would otherwise restart in a loop.
+    for entry in $(printf '%s' "$TRUSTED_PROXIES" | tr ',' ' '); do
+        if ! printf '%s' "$entry" | grep -Eq '^(([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-fA-F:]*:[0-9a-fA-F:.]*)(/[0-9]{1,3})?$'; then
+            echo "post-config: invalid TRUSTED_PROXIES entry '$entry' (expected IP or CIDR, e.g. 172.18.0.1)."
+            exit 1
+        fi
+    done
     sed -i '/^[[:space:]]*trustedproxies[[:space:]]*=/d' "$SIGNALING_CONF"
     sed -i "/^\[app\]/a trustedproxies = ${TRUSTED_PROXIES}" "$SIGNALING_CONF"
     echo "post-config: trusted proxies: ${TRUSTED_PROXIES}"
