@@ -623,7 +623,7 @@ func (s *ProxyServer) loadConfig(config *goconf.ConfigFile, fromReload bool) err
 			s.logger.Printf("Trusted proxies: %s", trustedProxiesIps)
 		} else {
 			trustedProxiesIps = client.DefaultTrustedProxies
-			s.logger.Printf("No trusted proxies configured, only allowing for %s", trustedProxiesIps)
+			s.logger.Printf("No trusted proxies configured; only loopback peers may provide forwarding headers: %s", trustedProxiesIps)
 		}
 		s.trustedProxies.Store(trustedProxiesIps)
 	} else if fromReload {

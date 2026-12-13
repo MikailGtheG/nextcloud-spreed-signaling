@@ -237,9 +237,14 @@ type Hub struct {
 
 	throttler async.Throttler
 
-	skipFederationVerify atomic.Bool
-	federationTimeout    atomic.Int64
-	skipIssuerCheck      atomic.Bool
+	skipFederationVerify      atomic.Bool
+	federationTimeout         atomic.Int64
+	skipIssuerCheck           atomic.Bool
+	federationAllowedNetworks atomic.Pointer[container.IPList]
+
+	janusEventsAllowedIPs      atomic.Pointer[container.IPList]
+	lastJanusEventsDeniedWarn  atomic.Int64
+	lastForwardedHeaderWarning atomic.Int64
 
 	allowedCandidates atomic.Pointer[container.IPList]
 	blockedCandidates atomic.Pointer[container.IPList]
@@ -366,7 +371,7 @@ func NewHub(ctx context.Context, cfg *goconf.ConfigFile, events events.AsyncEven
 		logger.Printf("Trusted proxies: %s", trustedProxiesIps)
 	} else {
 		trustedProxiesIps = client.DefaultTrustedProxies
-		logger.Printf("No trusted proxies configured, only allowing for %s", trustedProxiesIps)
+		logger.Printf("No trusted proxies configured; only loopback peers may provide forwarding headers: %s", trustedProxiesIps)
 	}
 
 	decodeCaches := make([]*container.LruCache[*session.SessionIdData], 0, numDecodeCaches)
@@ -480,8 +485,8 @@ func NewHub(ctx context.Context, cfg *goconf.ConfigFile, events events.AsyncEven
 	} else {
 		logger.Printf("No candidates allowlist")
 	}
-	if value, _ := cfg.GetString("mcu", "blockedcandidates"); value != "" {
-		blocked, err := container.ParseIPList(value)
+	if value, _ := cfg.GetString("mcu", "blockedcandidates"); value != "none" {
+		blocked, err := container.ParseBlockedCandidates(value)
 		if err != nil {
 			return nil, fmt.Errorf("invalid blockedcandidates: %w", err)
 		}
@@ -489,13 +494,19 @@ func NewHub(ctx context.Context, cfg *goconf.ConfigFile, events events.AsyncEven
 		logger.Printf("Candidates blocklist: %s", blocked)
 		hub.blockedCandidates.Store(blocked)
 	} else {
-		logger.Printf("No candidates blocklist")
+		logger.Printf("WARNING: Candidates blocklist disabled")
 	}
 
 	hub.trustedProxies.Store(trustedProxiesIps)
 	hub.geoipOverrides.Store(geoipOverrides)
 	hub.loadTimeouts(cfg)
 	hub.loadSkipFederationVerify(cfg, false)
+	if err := hub.loadFederationAllowedNetworks(cfg, false); err != nil {
+		return nil, err
+	}
+	if err := hub.loadJanusEventsAllowedIPs(cfg, false); err != nil {
+		return nil, err
+	}
 	hub.loadSkipIssuerCheck(cfg, false)
 	hub.loadInternalClientsSecret(cfg)
 
@@ -632,6 +643,70 @@ func (h *Hub) loadSkipFederationVerify(cfg *goconf.ConfigFile, fromReload bool) 
 	}
 }
 
+// loadFederationAllowedNetworks loads the optional list of private / special
+// purpose networks that federation targets may resolve to. Public unicast
+// addresses are always allowed, everything else must be listed explicitly.
+func (h *Hub) loadFederationAllowedNetworks(cfg *goconf.ConfigFile, fromReload bool) error {
+	value, _ := cfg.GetString("federation", "allowednetworks")
+	if value == "" {
+		if allowPrivate, _ := cfg.GetBool("federation", "allowprivate"); allowPrivate {
+			// Compatibility with the previous boolean option of this fork:
+			// private (RFC1918 / ULA) ranges only, never loopback or link-local.
+			value = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7"
+			h.logger.Println("WARNING: [federation] allowprivate is deprecated, use allowednetworks with explicit networks instead")
+		}
+	}
+
+	var allowed *container.IPList
+	if value != "" {
+		var err error
+		if allowed, err = container.ParseIPList(value); err != nil {
+			if fromReload {
+				h.logger.Printf("Invalid federation allowednetworks %q: %s", value, err)
+				return nil
+			}
+			return fmt.Errorf("invalid federation allowednetworks: %w", err)
+		}
+	}
+
+	prev := h.federationAllowedNetworks.Swap(allowed)
+	if !fromReload || prev.String() != allowed.String() {
+		if allowed.Empty() {
+			h.logger.Println("Federation targets are restricted to public addresses")
+		} else {
+			h.logger.Printf("Federation targets may additionally use networks %s", allowed)
+		}
+	}
+	return nil
+}
+
+func (h *Hub) getFederationAllowedNetworks() *container.IPList {
+	return h.federationAllowedNetworks.Load()
+}
+
+// loadJanusEventsAllowedIPs loads the peers that may connect using the
+// unauthenticated "janus-events" websocket subprotocol.
+func (h *Hub) loadJanusEventsAllowedIPs(cfg *goconf.ConfigFile, fromReload bool) error {
+	allowed := container.DefaultAllowedIPs()
+	if value, _ := cfg.GetString("mcu", "januseventsallowedips"); value != "" {
+		parsed, err := container.ParseIPList(value)
+		if err != nil {
+			if fromReload {
+				h.logger.Printf("Invalid januseventsallowedips %q: %s", value, err)
+				return nil
+			}
+			return fmt.Errorf("invalid januseventsallowedips: %w", err)
+		}
+		allowed = parsed
+	}
+
+	prev := h.janusEventsAllowedIPs.Swap(allowed)
+	if !fromReload || prev.String() != allowed.String() {
+		h.logger.Printf("Janus events may be sent from %s", allowed)
+	}
+	return nil
+}
+
 func (h *Hub) loadSkipIssuerCheck(cfg *goconf.ConfigFile, fromReload bool) {
 	skipIssuerCheck, _ := cfg.GetBool("backend", "skipissuercheck")
 	if prev := h.skipIssuerCheck.Swap(skipIssuerCheck); fromReload && prev == skipIssuerCheck {
@@ -705,6 +780,8 @@ func (h *Hub) Reload(ctx context.Context, config *goconf.ConfigFile) {
 	h.loadInternalClientsSecret(config)
 	h.loadTimeouts(config)
 	h.loadSkipFederationVerify(config, true)
+	_ = h.loadFederationAllowedNetworks(config, true)
+	_ = h.loadJanusEventsAllowedIPs(config, true)
 	h.loadSkipIssuerCheck(config, true)
 
 	trustedProxies, _ := config.GetString("app", "trustedproxies")
@@ -713,7 +790,7 @@ func (h *Hub) Reload(ctx context.Context, config *goconf.ConfigFile) {
 			h.logger.Printf("Trusted proxies: %s", trustedProxiesIps)
 		} else {
 			trustedProxiesIps = client.DefaultTrustedProxies
-			h.logger.Printf("No trusted proxies configured, only allowing for %s", trustedProxiesIps)
+			h.logger.Printf("No trusted proxies configured; only loopback peers may provide forwarding headers: %s", trustedProxiesIps)
 		}
 		h.trustedProxies.Store(trustedProxiesIps)
 	} else {
@@ -734,15 +811,15 @@ func (h *Hub) Reload(ctx context.Context, config *goconf.ConfigFile) {
 		h.logger.Printf("No candidates allowlist")
 		h.allowedCandidates.Store(nil)
 	}
-	if value, _ := config.GetString("mcu", "blockedcandidates"); value != "" {
-		if blocked, err := container.ParseIPList(value); err != nil {
+	if value, _ := config.GetString("mcu", "blockedcandidates"); value != "none" {
+		if blocked, err := container.ParseBlockedCandidates(value); err != nil {
 			h.logger.Printf("invalid blockedcandidates: %s", err)
 		} else {
 			h.logger.Printf("Candidates blocklist: %s", blocked)
 			h.blockedCandidates.Store(blocked)
 		}
 	} else {
-		h.logger.Printf("No candidates blocklist")
+		h.logger.Printf("WARNING: Candidates blocklist disabled")
 		h.blockedCandidates.Store(nil)
 	}
 
@@ -1201,11 +1278,11 @@ func (h *Hub) processRegister(client ClientWithSession, message *api.ClientMessa
 
 	userId := auth.Auth.UserId
 	if userId != "" {
-		h.logger.Printf("Register user %s@%s from %s in %s (%s) %s (private=%s)", userId, backend.Id(), client.RemoteAddr(), client.Country(), client.UserAgent(), publicSessionId, privateSessionId)
+		h.logger.Printf("Register user %s@%s from %s in %s (%s) %s", userId, backend.Id(), client.RemoteAddr(), client.Country(), client.UserAgent(), publicSessionId)
 	} else if message.Hello.Auth.Type != api.HelloClientTypeClient {
-		h.logger.Printf("Register %s@%s from %s in %s (%s) %s (private=%s)", message.Hello.Auth.Type, backend.Id(), client.RemoteAddr(), client.Country(), client.UserAgent(), publicSessionId, privateSessionId)
+		h.logger.Printf("Register %s@%s from %s in %s (%s) %s", message.Hello.Auth.Type, backend.Id(), client.RemoteAddr(), client.Country(), client.UserAgent(), publicSessionId)
 	} else {
-		h.logger.Printf("Register anonymous@%s from %s in %s (%s) %s (private=%s)", backend.Id(), client.RemoteAddr(), client.Country(), client.UserAgent(), publicSessionId, privateSessionId)
+		h.logger.Printf("Register anonymous@%s from %s in %s (%s) %s", backend.Id(), client.RemoteAddr(), client.Country(), client.UserAgent(), publicSessionId)
 	}
 
 	session, err := NewClientSession(h, privateSessionId, publicSessionId, sessionIdData, backend, message.Hello, auth.Auth)
@@ -1296,7 +1373,7 @@ func (h *Hub) processUnregister(client ClientWithSession) Session {
 	}
 	h.mu.Unlock()
 	if session != nil {
-		h.logger.Printf("Unregister %s (private=%s)", session.PublicId(), session.PrivateId())
+		h.logger.Printf("Unregister %s", session.PublicId())
 		if cs, ok := session.(*ClientSession); ok {
 			cs.ClearClient(client)
 		}
@@ -1321,14 +1398,14 @@ func (h *Hub) processMessage(client ClientWithSession, data []byte) {
 
 	if err := message.CheckValid(); err != nil {
 		if session := client.GetSession(); session != nil {
-			h.logger.Printf("Invalid message %+v from client %s: %v", message, session.PublicId(), err)
+			h.logger.Printf("Invalid message type %q from client %s: %v", message.Type, session.PublicId(), err)
 			if err, ok := err.(*api.Error); ok {
 				session.SendMessage(message.NewErrorServerMessage(err))
 			} else {
 				session.SendMessage(message.NewErrorServerMessage(InvalidFormat))
 			}
 		} else {
-			h.logger.Printf("Invalid message %+v from %s: %v", message, client.RemoteAddr(), err)
+			h.logger.Printf("Invalid message type %q from %s: %v", message.Type, client.RemoteAddr(), err)
 			if err, ok := err.(*api.Error); ok {
 				client.SendMessage(message.NewErrorServerMessage(err))
 			} else {
@@ -1377,9 +1454,9 @@ func (h *Hub) processMessage(client ClientWithSession, data []byte) {
 	case "bye":
 		h.processByeMsg(client, &message)
 	case "hello":
-		h.logger.Printf("Ignore hello %+v for already authenticated connection %s", message.Hello, session.PublicId())
+		h.logger.Printf("Ignore redundant hello for already authenticated connection %s", session.PublicId())
 	default:
-		h.logger.Printf("Ignore unknown message %+v from %s", message, session.PublicId())
+		h.logger.Printf("Ignore unknown message type %q from %s", message.Type, session.PublicId())
 	}
 }
 
@@ -1520,7 +1597,7 @@ func (h *Hub) processHello(client ClientWithSession, message *api.ClientMessage)
 		if !ok {
 			// Should never happen as clients only can resume their own sessions.
 			h.mu.Unlock()
-			h.logger.Printf("Client resumed non-client session %s (private=%s)", session.PublicId(), session.PrivateId())
+			h.logger.Printf("Client resumed non-client session %s", session.PublicId())
 			statsHubSessionResumeFailed.Inc()
 			client.SendMessage(message.NewErrorServerMessage(NoSuchSession))
 			return
@@ -1562,7 +1639,7 @@ func (h *Hub) processHello(client ClientWithSession, message *api.ClientMessage)
 		delete(h.expectHelloClients, client)
 		h.mu.Unlock()
 
-		h.logger.Printf("Resume session from %s in %s (%s) %s (private=%s)", client.RemoteAddr(), client.Country(), client.UserAgent(), session.PublicId(), session.PrivateId())
+		h.logger.Printf("Resume session from %s in %s (%s) %s", client.RemoteAddr(), client.Country(), client.UserAgent(), session.PublicId())
 
 		statsHubSessionsResumedTotal.WithLabelValues(clientSession.Backend().Id(), string(clientSession.ClientType())).Inc()
 		h.sendHelloResponse(clientSession, message)
@@ -2477,7 +2554,7 @@ func (h *Hub) publishFederatedSessions() (int, *sync.WaitGroup) {
 				defer cancel()
 
 				if err := h.roomPing.SendPings(sendCtx, roomId, url, entries); err != nil {
-					h.logger.Printf("Error pinging room %s for active entries %+v: %s", roomId, entries, err)
+					h.logger.Printf("Error pinging room %s for %d active entries: %s", roomId, len(entries), err)
 				}
 			}(roomId, urls[u], e)
 		}
@@ -2710,7 +2787,7 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 			var data api.MessageClientMessageData
 			if err := data.UnmarshalJSON(msg.Data); err == nil {
 				if err := data.CheckValid(); err != nil {
-					h.logger.Printf("Invalid message %+v from client %s: %v", message, session.PublicId(), err)
+					h.logger.Printf("Invalid message type %q from client %s: %v", message.Type, session.PublicId(), err)
 					if err, ok := err.(*api.Error); ok {
 						session.SendMessage(message.NewErrorServerMessage(err))
 					} else {
@@ -2832,7 +2909,7 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 					var data api.MessageClientMessageData
 					if err := data.UnmarshalJSON(msg.Data); err == nil {
 						if err := data.CheckValid(); err != nil {
-							h.logger.Printf("Invalid message %+v from client %s: %v", message, session.PublicId(), err)
+							h.logger.Printf("Invalid message type %q from client %s: %v", message.Type, session.PublicId(), err)
 							if err, ok := err.(*api.Error); ok {
 								session.SendMessage(message.NewErrorServerMessage(err))
 							} else {
@@ -2848,7 +2925,7 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 		}
 	}
 	if subject == "" {
-		h.logger.Printf("Unknown recipient in message %+v from %s", msg, session.PublicId())
+		h.logger.Printf("Unknown recipient in message from session %s", session.PublicId())
 		return
 	}
 
@@ -2887,18 +2964,18 @@ func (h *Hub) processMessageMsg(sess Session, message *api.ClientMessage) {
 
 				mc, err := recipient.GetOrCreateSubscriber(ctx, h.mcu, session.PublicId(), sfu.StreamType(clientData.RoomType))
 				if err != nil {
-					h.logger.Printf("Could not create MCU subscriber for session %s to send %+v to %s: %s", session.PublicId(), clientData, recipient.PublicId(), err)
+					h.logger.Printf("Could not create MCU subscriber for session %s to %s: %s", session.PublicId(), recipient.PublicId(), err)
 					sendMcuClientNotFound(session, message)
 					return
 				} else if mc == nil {
-					h.logger.Printf("No MCU subscriber found for session %s to send %+v to %s", session.PublicId(), clientData, recipient.PublicId())
+					h.logger.Printf("No MCU subscriber found for session %s to %s", session.PublicId(), recipient.PublicId())
 					sendMcuClientNotFound(session, message)
 					return
 				}
 
 				mc.SendMessage(session.Context(), msg, clientData, func(err error, response api.StringMap) {
 					if err != nil {
-						h.logger.Printf("Could not send MCU message %+v for session %s to %s: %s", clientData, session.PublicId(), recipient.PublicId(), err)
+						h.logger.Printf("Could not send MCU message for session %s to %s: %s", session.PublicId(), recipient.PublicId(), err)
 						sendMcuProcessingFailed(session, message)
 						return
 					} else if response == nil {
@@ -3037,7 +3114,7 @@ func isMessageRecipientAllowed(session Session, restriction *events.AsyncRoomRes
 func (h *Hub) processControlMsg(session Session, message *api.ClientMessage) {
 	msg := message.Control
 	if !isAllowedToControl(session) {
-		h.logger.Printf("Ignore control message %+v from %s", msg, session.PublicId())
+		h.logger.Printf("Ignore control message from %s", session.PublicId())
 		return
 	}
 
@@ -3117,7 +3194,7 @@ func (h *Hub) processControlMsg(session Session, message *api.ClientMessage) {
 		}
 	}
 	if subject == "" {
-		h.logger.Printf("Unknown recipient in message %+v from %s", msg, session.PublicId())
+		h.logger.Printf("Unknown recipient in message from session %s", session.PublicId())
 		return
 	}
 
@@ -3169,7 +3246,7 @@ func (h *Hub) processInternalMsg(sess Session, message *api.ClientMessage) {
 		// Client is not connected yet.
 		return
 	} else if session.ClientType() != api.HelloClientTypeInternal {
-		h.logger.Printf("Ignore internal message %+v from %s", msg, session.PublicId())
+		h.logger.Printf("Ignore internal message from %s", session.PublicId())
 		return
 	}
 
@@ -3182,7 +3259,7 @@ func (h *Hub) processInternalMsg(sess Session, message *api.ClientMessage) {
 		msg := msg.AddSession
 		room := h.GetRoomForBackend(msg.RoomId, session.Backend())
 		if room == nil {
-			h.logger.Printf("Ignore add session message %+v for invalid room %s from %s", *msg, msg.RoomId, session.PublicId())
+			h.logger.Printf("Ignore add session message for invalid room %s from %s", msg.RoomId, session.PublicId())
 			return
 		}
 
@@ -3265,7 +3342,7 @@ func (h *Hub) processInternalMsg(sess Session, message *api.ClientMessage) {
 		msg := msg.UpdateSession
 		room := h.GetRoomForBackend(msg.RoomId, session.Backend())
 		if room == nil {
-			h.logger.Printf("Ignore remove session message %+v for invalid room %s from %s", *msg, msg.RoomId, session.PublicId())
+			h.logger.Printf("Ignore remove session message for invalid room %s from %s", msg.RoomId, session.PublicId())
 			return
 		}
 
@@ -3303,7 +3380,7 @@ func (h *Hub) processInternalMsg(sess Session, message *api.ClientMessage) {
 		msg := msg.RemoveSession
 		room := h.GetRoomForBackend(msg.RoomId, session.Backend())
 		if room == nil {
-			h.logger.Printf("Ignore remove session message %+v for invalid room %s from %s", *msg, msg.RoomId, session.PublicId())
+			h.logger.Printf("Ignore remove session message for invalid room %s from %s", msg.RoomId, session.PublicId())
 			return
 		}
 
@@ -3367,7 +3444,7 @@ func (h *Hub) processInternalMsg(sess Session, message *api.ClientMessage) {
 			}
 		}
 	default:
-		h.logger.Printf("Ignore unsupported internal message %+v from %s", msg, session.PublicId())
+		h.logger.Printf("Ignore unsupported internal message from %s", session.PublicId())
 		return
 	}
 }
@@ -3586,11 +3663,11 @@ func (h *Hub) processMcuMessage(session *ClientSession, client_message *api.Clie
 		}
 	}
 	if err != nil {
-		h.logger.Printf("Could not create MCU %s for session %s to send %+v to %s: %s", clientType, session.PublicId(), data, message.Recipient.SessionId, err)
+		h.logger.Printf("Could not create MCU %s for session %s to %s: %s", clientType, session.PublicId(), message.Recipient.SessionId, err)
 		sendMcuClientNotFound(session, client_message)
 		return
 	} else if mc == nil {
-		h.logger.Printf("No MCU %s found for session %s to send %+v to %s", clientType, session.PublicId(), data, message.Recipient.SessionId)
+		h.logger.Printf("No MCU %s found for session %s to %s", clientType, session.PublicId(), message.Recipient.SessionId)
 		sendMcuClientNotFound(session, client_message)
 		return
 	}
@@ -3598,7 +3675,7 @@ func (h *Hub) processMcuMessage(session *ClientSession, client_message *api.Clie
 	mc.SendMessage(session.Context(), message, data, func(err error, response api.StringMap) {
 		if err != nil {
 			if !errors.Is(err, api.ErrCandidateFiltered) {
-				h.logger.Printf("Could not send MCU message %+v for session %s to %s: %s", data, session.PublicId(), message.Recipient.SessionId, err)
+				h.logger.Printf("Could not send MCU message for session %s to %s: %s", session.PublicId(), message.Recipient.SessionId, err)
 				sendMcuProcessingFailed(session, client_message)
 			}
 			return
@@ -3766,10 +3843,22 @@ func (h *Hub) GetServerInfoDialout() (result []talk.BackendServerInfoDialout) {
 }
 
 func (h *Hub) getRealUserIP(r *http.Request) string {
-	return client.GetRealUserIP(r, h.trustedProxies.Load())
+	trusted := h.trustedProxies.Load()
+	if isIgnoredPrivateForwarder(r, trusted) && shouldWarn(&h.lastForwardedHeaderWarning, 10*time.Minute) {
+		h.logger.Printf("WARNING: Ignoring forwarding headers from untrusted private peer %s; add your reverse proxy to [app] trustedproxies, otherwise all clients share its address (GeoIP and brute-force throttling are affected)", r.RemoteAddr)
+	}
+	return client.GetRealUserIP(r, trusted)
 }
 
 func (h *Hub) serveWs(w http.ResponseWriter, r *http.Request) {
+	if slices.Contains(websocket.Subprotocols(r), janus.EventsSubprotocol) &&
+		!isAllowedJanusEventPeer(r, h.janusEventsAllowedIPs.Load()) {
+		if shouldWarn(&h.lastJanusEventsDeniedWarn, time.Minute) {
+			h.logger.Printf("Rejected Janus events connection from %s; if this is your Janus server, add its IP to [mcu] januseventsallowedips and make sure the connection does not pass a reverse proxy", r.RemoteAddr)
+		}
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 	addr := h.getRealUserIP(r)
 	agent := r.Header.Get("User-Agent")
 
@@ -3785,7 +3874,8 @@ func (h *Hub) serveWs(w http.ResponseWriter, r *http.Request) {
 
 	ctx := log.NewLoggerContext(r.Context(), h.logger)
 	if conn.Subprotocol() == janus.EventsSubprotocol {
-		janus.RunEventsHandler(ctx, h.mcu, conn, addr, agent)
+		peerIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+		janus.RunEventsHandler(ctx, h.mcu, conn, peerIP, agent)
 		return
 	}
 

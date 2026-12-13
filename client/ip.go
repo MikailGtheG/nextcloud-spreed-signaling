@@ -31,7 +31,11 @@ import (
 )
 
 var (
-	DefaultTrustedProxies = container.DefaultPrivateIPs()
+	// DefaultTrustedProxies are used if no "trustedproxies" are configured.
+	// Only loopback peers may provide forwarding headers by default, other
+	// proxies (e.g. in Docker bridge networks) must be configured explicitly
+	// as otherwise any client in these networks could spoof its address.
+	DefaultTrustedProxies = container.DefaultAllowedIPs()
 )
 
 func GetRealUserIP(r *http.Request, trusted *container.IPList) string {
