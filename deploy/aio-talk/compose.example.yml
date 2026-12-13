@@ -1,0 +1,23 @@
+services:
+  nc-talk:
+    container_name: talk_hpb
+    image: local/aio-talk-patched:hardening-v2
+    init: true
+    ports:
+      - "3478:3478/tcp"
+      - "3478:3478/udp"
+      - "5349:5349/tcp"           # TURN über TLS ("turns:")
+      - "127.0.0.1:8181:8081/tcp" # Signaling nur für den lokalen Reverse-Proxy
+    volumes:
+      - /opt/hpb/tls:/tls:ro      # fullchain.pem + privkey.pem, lesbar für uid 1000
+    environment:
+      - NC_DOMAIN=chat.example.com
+      - TALK_HOST=signal.example.com
+      - TURN_SECRET=
+      - SIGNALING_SECRET=
+      - INTERNAL_SECRET=
+      - TALK_PORT=3478
+      - TALK_TLS_PORT=5349
+      - TRUSTED_PROXIES=172.18.0.1  # Gateway des Compose-Netzes, siehe README
+      - TZ=Europe/Berlin
+    restart: unless-stopped
