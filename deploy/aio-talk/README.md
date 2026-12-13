@@ -1,8 +1,11 @@
 # AIO-Talk mit diesem Signaling-Fork
 
 Der AIO-Talk-Container enthält **eturnal** (TURN), Janus, NATS und den
-Signaling-Server. `start.sh` erzeugt die Konfiguration bei jedem Start neu,
-deshalb werden TLS und `trustedproxies` hier über Umgebungsvariablen gesetzt.
+Signaling-Server. Das originale `start.sh` des Images erzeugt die Konfiguration
+bei jedem Start neu und bleibt unverändert (umbenannt in `/start-aio.sh`).
+Danach ergänzt `/post-config.sh` die erzeugten Dateien um TLS und
+`trustedproxies`, gesteuert über Umgebungsvariablen. Das funktioniert
+unabhängig von der AIO-Version.
 
 | Variable | Bedeutung |
 |---|---|
@@ -13,7 +16,7 @@ deshalb werden TLS und `trustedproxies` hier über Umgebungsvariablen gesetzt.
 
 ## Bauen
 
-    sudo docker build -f deploy/aio-talk/Dockerfile -t local/aio-talk-patched:hardening-v2 .
+    sudo docker build --pull -f deploy/aio-talk/Dockerfile -t local/aio-talk-patched:hardening-v2 .
 
 ## Zertifikat für eturnal bereitstellen
 
