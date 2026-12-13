@@ -2,7 +2,7 @@ name: Security regression review
 
 on:
   push:
-    branches: [ master ]
+    branches: [ master, 'hardening/**' ]
   pull_request:
     branches: [ master ]
     paths:

@@ -2,7 +2,7 @@ name: lint
 
 on:
   push:
-    branches: [ master ]
+    branches: [ master, 'hardening/**' ]
     paths:
       - '.github/workflows/lint.yml'
       - '.golangci.yml'
