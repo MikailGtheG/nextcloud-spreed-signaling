@@ -207,8 +207,8 @@ func (s *Settings) load(config *goconf.ConfigFile) error {
 		s.Logger.Printf("No candidates allowlist")
 		s.allowedCandidates.Store(nil)
 	}
-	if value, _ := config.GetString("mcu", "blockedcandidates"); value != "" {
-		blocked, err := container.ParseIPList(value)
+	if value, _ := config.GetString("mcu", "blockedcandidates"); value != "none" {
+		blocked, err := container.ParseBlockedCandidates(value)
 		if err != nil {
 			return fmt.Errorf("invalid blockedcandidates: %w", err)
 		}
@@ -216,7 +216,7 @@ func (s *Settings) load(config *goconf.ConfigFile) error {
 		s.Logger.Printf("Candidates blocklist: %s", blocked)
 		s.blockedCandidates.Store(blocked)
 	} else {
-		s.Logger.Printf("No candidates blocklist")
+		s.Logger.Printf("WARNING: Candidates blocklist disabled")
 		s.blockedCandidates.Store(nil)
 	}
 

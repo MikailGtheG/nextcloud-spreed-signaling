@@ -53,7 +53,11 @@ debug = false
 # Comma separated list of trusted proxies (IPs or CIDR networks) that may set
 # the "X-Real-Ip" or "X-Forwarded-For" headers. If both are provided, the
 # "X-Real-Ip" header will take precedence (if valid).
-# Leave empty to allow loopback and local addresses.
+# SECURITY: Leave empty to trust only loopback (127.0.0.1 and ::1). If your
+# reverse proxy runs in a Docker / bridge network or on another host, list its
+# exact IP address here; otherwise all clients share the proxy address (GeoIP
+# and brute-force throttling will be affected, a warning is logged). Make sure
+# the proxy overwrites inbound X-Real-IP and X-Forwarded-For headers.
 #trustedproxies =
 
 [sessions]
@@ -100,6 +104,15 @@ internalsecret = the-shared-secret-for-internal-clients
 # Reduce this if a proxy / firewall closes idle connections earlier.
 # Changes only affect new federation connections.
 #pinginterval = 45
+
+# Security: federation targets may only resolve to public unicast addresses by
+# default. Loopback, link-local (e.g. cloud metadata services), private and
+# other special-purpose addresses are blocked. The check is performed on every
+# resolved address right before connecting, which also prevents DNS rebinding.
+# Comma-separated list of additional networks (IPs or CIDR) that federation
+# targets may use, e.g. for trusted installations in the same LAN / VPN.
+# Only list exact hosts or narrow networks you control.
+#allowednetworks = 10.0.5.0/24
 
 [backend]
 # Type of backend configuration.
@@ -210,6 +223,13 @@ connectionsperhost = 8
 # Leave empty to disable MCU functionality.
 #type =
 
+# Security: direct Janus WebSocket event senders are accepted only from
+# loopback by default (127.0.0.1 and ::1), ignoring forwarded IP headers.
+# If Janus runs in a different container/host, set its exact private IP or
+# narrow CIDR here. Do not expose the janus-events subprotocol publicly.
+# Configure the reverse proxy to deny requests with this subprotocol.
+#januseventsallowedips = 127.0.0.1, ::1
+
 # For type "janus": the URL to the websocket endpoint of the MCU server.
 # For type "proxy": a space-separated list of proxy URLs to connect to.
 #url =
@@ -231,7 +251,14 @@ connectionsperhost = 8
 #allowedcandidates = 10.0.0.0/8
 
 # List of IP addresses / subnets to filter from candidates received by clients.
-#blockedcandidates = 1.2.3.0/24
+# If not set, candidates for loopback, link-local (incl. cloud metadata
+# services), unspecified, multicast and reserved addresses are filtered, so
+# clients can't make the SFU send connectivity checks to local services.
+# Private networks are not filtered by default; add them here if your clients
+# never connect from a LAN / VPN (e.g. "10.0.0.0/8, 172.16.0.0/12,
+# 192.168.0.0/16"). Use "none" to disable filtering completely (not
+# recommended).
+#blockedcandidates = 127.0.0.0/8, ::1, 169.254.0.0/16, fe80::/10
 
 # For type "janus": time in seconds subscribers stay on a lower simulcast
 # substream after Janus fell back to it because the higher one stopped.
@@ -305,6 +332,12 @@ connectionsperhost = 8
 # A comma-separated list of TURN servers to use. Leave empty to disable the
 # TURN REST API.
 #servers = turn:1.2.3.4:9991?transport=udp,turn:1.2.3.4:9991?transport=tcp
+
+# Validity of generated TURN credentials in seconds (300 - 604800). Shorter
+# values reduce the time leaked credentials can be abused, but must be longer
+# than your longest calls if the TURN server checks expiry on refresh.
+# Defaults to 86400 (24 hours).
+#ttl = 86400
 
 [geoip]
 # License key to use when downloading the MaxMind GeoIP database. You can

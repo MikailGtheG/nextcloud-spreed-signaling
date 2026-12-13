@@ -1,0 +1,48 @@
+name: Security regression review
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+    paths:
+      - '.github/workflows/security-regression.yml'
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  race-and-vet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: true
+      - name: Check formatting (all Go files)
+        run: |
+          unformatted=$(gofmt -l $(git ls-files '*.go'))
+          test -z "$unformatted" || { echo "Not gofmt-formatted:"; echo "$unformatted"; exit 1; }
+      - name: Vet and race regression tests
+        run: |
+          go vet ./api ./container ./server ./sfu/janus
+          go test -race -count=1 -timeout=300s -run 'Test(Housekeeping|BackendRequestBodyReadLimit|FederationURLValidation|FederationEgress|JanusEvent|JanusSubprotocol|ForwardedHeader|DefaultBlockedCandidates|FilterCandidate)' ./api ./container ./server ./sfu/janus
+
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: true
+      - name: Check reachable vulnerable Go dependencies
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
